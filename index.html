@@ -648,8 +648,9 @@
         <div class="panel-body">
           <div class="toolbar">
             <div class="btn-group" role="group" aria-label="词库筛选">
-              <button type="button" class="chip filter-chip" data-filter="all" aria-pressed="true" id="all-chip">全部 (199)</button>
-              <button type="button" class="chip filter-chip" data-filter="spell" aria-pressed="false" id="spell-chip">✍️ 写译必拼 (29)</button>
+              <button type="button" class="chip filter-chip" data-filter="all" aria-pressed="true" id="all-chip">全部 (209)</button>
+              <button type="button" class="chip filter-chip" data-filter="due" aria-pressed="false" id="due-chip">⏰ 到期复习 (0)</button>
+              <button type="button" class="chip filter-chip" data-filter="spell" aria-pressed="false" id="spell-chip">✍️ 写译必拼 (42)</button>
               <button type="button" class="chip filter-chip" data-filter="mistake" aria-pressed="false" id="mistake-chip">🩹 错词本 (52)</button>
               <button type="button" class="chip filter-chip" data-filter="core" aria-pressed="false">🔥 极高频 (4-9套)</button>
               <button type="button" class="chip filter-chip" data-filter="exam" aria-pressed="false">🎯 选词/阅读考点</button>
@@ -726,10 +727,53 @@
 
     function loadProgress() {
       try {
-        return JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+        const raw = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+        const migrated = {};
+        const now = Date.now();
+        for (const [id, val] of Object.entries(raw)) {
+          if (typeof val === "string") {
+            if (val === "known") {
+              migrated[id] = { status: "known", streak: 2, nextDue: now + 24 * 3600000 };
+            } else {
+              migrated[id] = { status: val, streak: 0, nextDue: 0 };
+            }
+          } else if (val && typeof val === "object" && val.status) {
+            migrated[id] = val;
+          }
+        }
+        return migrated;
       } catch {
         return {};
       }
+    }
+
+    function getRec(id) {
+      return state.progress[id] || { status: "", streak: 0, nextDue: 0 };
+    }
+
+    function isDue(id) {
+      const r = state.progress[id];
+      if (!r) return false;
+      if (r.status === "unknown" || r.status === "fuzzy") return true;
+      return r.nextDue > 0 && Date.now() >= r.nextDue;
+    }
+
+    function recordResult(id, action) {
+      const now = Date.now();
+      const prev = getRec(id);
+      if (action === "known") {
+        const streak = (prev.streak || 0) + 1;
+        if (streak >= 2) {
+          const hrs = streak === 2 ? 24 : 48;
+          state.progress[id] = { status: "known", streak, nextDue: now + hrs * 3600000 };
+        } else {
+          state.progress[id] = { status: "learning", streak: 1, nextDue: now + 4 * 3600000 };
+        }
+      } else {
+        state.progress[id] = { status: action, streak: 0, nextDue: 0 };
+      }
+      saveProgress();
+      return state.progress[id];
     }
 
     function saveProgress() {
@@ -789,7 +833,8 @@
 
     function getFilteredWords() {
       return DATA.words.filter(w => {
-        const st = state.progress[w.id];
+        const st = getRec(w.id).status;
+        if (state.filter === "due") return isDue(w.id);
         if (state.filter === "spell") return Boolean(w.spell);
         if (state.filter === "mistake") return Boolean(w.mistake);
         if (state.filter === "core") return w.tier === "core";
@@ -801,13 +846,15 @@
 
     function rebuildQueue(resetIndex = true) {
       const list = getFilteredWords();
-      // Prioritize unlearned / unknown / fuzzy first, known at end
+      // Prioritize unknown > fuzzy > due > unseen > learning > known
       const rank = id => {
-        const st = state.progress[id];
-        if (st === "unknown") return 0;
-        if (st === "fuzzy") return 1;
-        if (!st) return 2;
-        return 3;
+        const r = state.progress[id];
+        if (!r) return 3;
+        if (r.status === "unknown") return 0;
+        if (r.status === "fuzzy") return 1;
+        if (isDue(id)) return 2;
+        if (r.status === "learning") return 4;
+        return 5;
       };
       state.queue = [...list].sort((a, b) => rank(a.id) - rank(b.id) || b.docs - a.docs);
       if (resetIndex) {
@@ -820,14 +867,17 @@
 
     function updateHeaderStats() {
       const vals = Object.values(state.progress);
-      const known = vals.filter(v => v === "known").length;
-      const review = vals.filter(v => v === "fuzzy" || v === "unknown").length;
+      const known = vals.filter(r => r.status === "known").length;
+      const review = vals.filter(r => r.status === "fuzzy" || r.status === "unknown").length;
+      const due = DATA.words.filter(w => isDue(w.id)).length;
 
       const spellCount = DATA.words.filter(w => w.spell).length;
       const mistakeCount = DATA.words.filter(w => w.mistake).length;
-      document.getElementById("mastery-pill").textContent = `✅ 已掌握 ${known}/${DATA.words.length}`;
+      document.getElementById("mastery-pill").textContent = `✅ 真掌握 ${known}/${DATA.words.length}`;
       document.getElementById("today-pill").textContent = `🔥 今日已刷 ${state.daily.count} 次`;
       document.getElementById("review-chip").textContent = `🟡❌ 待巩固 (${review})`;
+      const dueChip = document.getElementById("due-chip");
+      if (dueChip) dueChip.textContent = `⏰ 到期复习 (${due})`;
       const allChip = document.getElementById("all-chip");
       if (allChip) allChip.textContent = `全部 (${DATA.words.length})`;
       const spellChip = document.getElementById("spell-chip");
@@ -848,8 +898,13 @@
         diffDays === 0 ? "🎯 今天就是六级考场！" : `⏳ 距 12.12 考试：约 ${diffDays} 天`;
     }
 
-    function statusBadge(st) {
-      if (st === "known") return '<span class="badge">✅ 已认识</span>';
+    function statusBadge(rec, id) {
+      const st = typeof rec === "string" ? rec : (rec && rec.status) || "";
+      if (id && isDue(id) && (st === "learning" || st === "known")) {
+        return '<span class="badge" style="color:var(--warn);">⏰ 到期该复习</span>';
+      }
+      if (st === "known") return '<span class="badge" style="color:var(--ok);">✅ 真掌握</span>';
+      if (st === "learning") return '<span class="badge" style="color:var(--accent);">🌱 初步记住 (1/2)</span>';
       if (st === "fuzzy") return '<span class="badge">🟡 模糊</span>';
       if (st === "unknown") return '<span class="badge">❌ 不认识</span>';
       return '<span class="badge">⬜ 未标记</span>';
@@ -880,7 +935,7 @@
       }
 
       const w = state.queue[state.qIndex];
-      const st = state.progress[w.id];
+      const rec = getRec(w.id);
       const answerHtml = state.flipped ? `
         <div class="answer-box">
           <p class="zh-meaning">${esc(w.pos)} ${esc(w.zh)}</p>
@@ -902,7 +957,7 @@
           <div class="card-top">
             <div>
               <span class="badge">📊 9套真题出现 ${w.docs} 套</span>
-              ${statusBadge(st)}
+              ${statusBadge(rec, w.id)}
             </div>
             <span>第 ${state.qIndex + 1} / ${state.queue.length} 词</span>
           </div>
@@ -947,14 +1002,13 @@
     }
 
     function markWord(id, status) {
-      state.progress[id] = status;
-      saveProgress();
+      const rec = recordResult(id, status);
       bumpDaily();
-      const label = status === "known" ? "已认识" : status === "fuzzy" ? "模糊" : "不认识";
+      const label = rec.status === "known" ? "真掌握" : rec.status === "learning" ? "初步记住(1/2)" : rec.status === "fuzzy" ? "模糊" : "不认识";
       announce(`${id} 标记为 ${label}`);
 
-      // If currently filtering review-only and marked known, remove from queue cleanly
-      if (state.filter === "review" && status === "known") {
+      // If currently filtering review/due and cleared, rebuild cleanly
+      if ((state.filter === "review" && status === "known") || (state.filter === "due" && !isDue(id))) {
         rebuildQueue(false);
         state.flipped = false;
       } else {
@@ -1002,13 +1056,12 @@
     function startSpell(customPool = null) {
       let source = customPool || getFilteredWords();
       if (!source.length) source = DATA.words.filter(w => w.spell);
-      // Prioritize unlearned / unknown / spell-tagged words first, then shuffle within groups
+      // Prioritize unknown > fuzzy > due > spell-tagged > unseen > learning > known
       const pool = [...source].sort((a, b) => {
-        const sa = state.progress[a.id];
-        const sb = state.progress[b.id];
-        const ra = (sa === "unknown" ? 0 : sa === "fuzzy" ? 1 : a.spell ? 2 : !sa ? 3 : 4);
-        const rb = (sb === "unknown" ? 0 : sb === "fuzzy" ? 1 : b.spell ? 2 : !sb ? 3 : 4);
-        return ra - rb || (Math.random() - 0.5);
+        const ra = getRec(a.id);
+        const rb = getRec(b.id);
+        const score = (w, r) => (r.status === "unknown" ? 0 : r.status === "fuzzy" ? 1 : isDue(w.id) ? 2 : w.spell && !r.status ? 3 : !r.status ? 4 : r.status === "learning" ? 5 : 6);
+        return score(a, ra) - score(b, rb) || (Math.random() - 0.5);
       });
       const limit = customPool ? pool.length : Math.min(12, pool.length);
       const questions = pool.slice(0, limit).map(target => ({
@@ -1186,8 +1239,7 @@
           cur.correct = false;
           cur.revealed = true;
           sp.streak = 0;
-          state.progress[w.id] = "unknown";
-          saveProgress();
+          recordResult(w.id, "unknown");
           bumpDaily();
           speak(w.word);
           renderVocabStage();
@@ -1214,14 +1266,13 @@
         if (cur.correct) {
           sp.correct += 1;
           sp.streak += 1;
-          if (!state.progress[w.id]) state.progress[w.id] = "known";
+          recordResult(w.id, "known");
           announce("拼写正确");
         } else {
           sp.streak = 0;
-          state.progress[w.id] = "unknown";
+          recordResult(w.id, "unknown");
           announce(`拼写有误，正确拼写是 ${w.word}`);
         }
-        saveProgress();
         bumpDaily();
         speak(w.word);
         renderVocabStage();
@@ -1351,13 +1402,12 @@
           const isOk = cur.chosen === cur.target.id;
           if (isOk) {
             qz.correct += 1;
-            if (!state.progress[cur.target.id]) state.progress[cur.target.id] = "known";
+            recordResult(cur.target.id, "known");
             announce("回答正确");
           } else {
-            state.progress[cur.target.id] = "unknown";
+            recordResult(cur.target.id, "unknown");
             announce(`回答错误，正确释义是 ${cur.target.zh}`);
           }
-          saveProgress();
           bumpDaily();
           renderVocabStage();
         });
@@ -1396,7 +1446,7 @@
                 <button type="button" class="list-speak" data-speak="${esc(w.word)}" aria-label="朗读 ${esc(w.word)}">🔊</button>
               </div>
               <div style="font-size:0.82rem; color:var(--muted);">
-                ${esc(w.pos)} · 出现 ${w.docs}/9 套 · ${statusBadge(state.progress[w.id])}
+                ${esc(w.pos)} · 出现 ${w.docs}/9 套 · ${statusBadge(state.progress[w.id], w.id)}
               </div>
               <div class="${state.maskListZh ? "masked-text" : ""}" style="font-weight:600;">${esc(w.zh)}</div>
               <div class="${state.maskListZh ? "masked-text" : ""}" style="font-size:0.85rem; color:var(--muted);">${esc(w.tip)}</div>
@@ -1430,8 +1480,7 @@
       );
       stage.querySelectorAll("[data-list-mark]").forEach(b =>
         b.addEventListener("click", () => {
-          state.progress[b.dataset.listMark] = b.dataset.val;
-          saveProgress();
+          recordResult(b.dataset.listMark, b.dataset.val);
           bumpDaily();
           renderList(stage);
         })
@@ -1482,31 +1531,42 @@
 
     function renderStats() {
       const vals = Object.values(state.progress);
-      const known = vals.filter(v => v === "known").length;
-      const fuzzy = vals.filter(v => v === "fuzzy").length;
-      const unknown = vals.filter(v => v === "unknown").length;
+      const known = vals.filter(r => r.status === "known").length;
+      const learning = vals.filter(r => r.status === "learning").length;
+      const fuzzy = vals.filter(r => r.status === "fuzzy").length;
+      const unknown = vals.filter(r => r.status === "unknown").length;
+      const due = DATA.words.filter(w => isDue(w.id)).length;
       const total = DATA.words.length;
-      const unseen = total - known - fuzzy - unknown;
+      const unseen = total - known - learning - fuzzy - unknown;
 
       const stage = document.getElementById("stats-stage");
       stage.innerHTML = `
         <div class="flashcard">
-          <h2 style="margin:0;">📊 10 天高频词掌握进度</h2>
+          <h2 style="margin:0;">📊 抗遗忘真掌握进度（连对 2 次才算真掌握）</h2>
           <progress class="mastery-bar" max="${total}" value="${known}"></progress>
-          <p style="margin:0; color:var(--muted);">已掌握 ${known} / ${total} 词（${Math.round(known / total * 100)}%）· 今日已刷 ${state.daily.count} 次</p>
+          <p style="margin:0; color:var(--muted);">真掌握 ${known} / ${total} 词（${Math.round(known / total * 100)}%）· 初步记住 ${learning} 词 · 到期复习 ${due} 词 · 今日已刷 ${state.daily.count} 次</p>
           <div class="stats-grid">
-            <div class="stat-card"><div>✅ 已认识</div><p class="stat-num" style="color:var(--ok);">${known}</p></div>
-            <div class="stat-card"><div>🟡 模糊待复盘</div><p class="stat-num" style="color:var(--warn);">${fuzzy}</p></div>
-            <div class="stat-card"><div>❌ 不认识重点攻克</div><p class="stat-num" style="color:var(--bad);">${unknown}</p></div>
+            <div class="stat-card"><div>✅ 真掌握 (连对≥2)</div><p class="stat-num" style="color:var(--ok);">${known}</p></div>
+            <div class="stat-card"><div>🌱 初步记住 (1/2)</div><p class="stat-num" style="color:var(--accent);">${learning}</p></div>
+            <div class="stat-card"><div>⏰ 当前到期复习</div><p class="stat-num" style="color:var(--warn);">${due}</p></div>
+            <div class="stat-card"><div>🟡❌ 模糊/不认识</div><p class="stat-num" style="color:var(--bad);">${fuzzy + unknown}</p></div>
             <div class="stat-card"><div>⬜ 还没刷到</div><p class="stat-num">${unseen}</p></div>
           </div>
           <div class="btn-group">
-            <button type="button" class="btn-primary" id="jump-spell-btn">⌨️ 考写译必拼 & 易错词</button>
-            <button type="button" class="btn-warn" id="jump-review-btn">🚀 只刷模糊 + 不认识的词 (${fuzzy + unknown})</button>
+            <button type="button" class="btn-primary" id="jump-due-btn">⏰ 先清到期复习 (${due})</button>
+            <button type="button" class="btn-ok" id="jump-spell-btn">⌨️ 考写译必拼 & 易错词</button>
+            <button type="button" class="btn-warn" id="jump-review-btn">🚀 只刷模糊 + 不认识 (${fuzzy + unknown})</button>
             <button type="button" class="btn-bad" id="reset-progress-btn">🗑️ 清空本地背词记录</button>
           </div>
         </div>
       `;
+
+      document.getElementById("jump-due-btn").addEventListener("click", () => {
+        selectTab(document.getElementById("tab-vocab"));
+        state.mode = "flashcard";
+        setModeButtons("flashcard");
+        setFilter("due");
+      });
 
       document.getElementById("jump-spell-btn").addEventListener("click", () => {
         selectTab(document.getElementById("tab-vocab"));
