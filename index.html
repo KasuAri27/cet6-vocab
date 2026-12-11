@@ -731,9 +731,9 @@
       <div role="tabpanel" id="panel-vocab" aria-labelledby="tab-vocab">
         <div class="panel-body">
           <div class="toolbar">
-            <div class="btn-group" role="group" aria-label="词库筛选">
-              <button type="button" class="chip filter-chip" data-filter="all" aria-pressed="true" id="all-chip">全部 (248)</button>
-              <button type="button" class="chip filter-chip" data-filter="due" aria-pressed="false" id="due-chip">⏰ 复习 (0)</button>
+            <div class="btn-group" role="group" aria-label="智能排序与刷词统计">
+              <span class="badge" id="seen-summary-pill" style="min-block-size:36px; padding:0.35rem 0.75rem;">🔄 累计已刷 0 次 · 盲认 0 / 350 词</span>
+              <button type="button" class="chip" id="reshuffle-btn">🔀 重新智能排序</button>
             </div>
             <div class="btn-group" role="group" aria-label="练习模式">
               <button type="button" class="chip mode-chip" data-mode="flashcard" aria-pressed="true">⚡ 闪卡速刷</button>
@@ -858,6 +858,8 @@
       maskPhraseEn: false,
       quiz: null,
       spellTest: null,
+      peekedThisCard: false,
+      spotCheckIds: new Set(),
       progress: loadProgress(),
       daily: loadDaily()
     };
@@ -878,9 +880,9 @@
         for (const [id, val] of Object.entries(raw)) {
           if (typeof val === "string") {
             if (val === "known") {
-              migrated[id] = { status: "known", streak: 2, nextDue: now + 24 * 3600000, wrongCount: 0, spellOkCount: 0 };
+              migrated[id] = { status: "known", streak: 2, nextDue: now + 24 * 3600000, wrongCount: 0, spellOkCount: 0, seenCount: 2, blindOkCount: 2, forgotBoost: 0 };
             } else {
-              migrated[id] = { status: val, streak: 0, nextDue: 0, wrongCount: 1, spellOkCount: 0 };
+              migrated[id] = { status: val, streak: 0, nextDue: 0, wrongCount: 1, spellOkCount: 0, seenCount: 1, blindOkCount: 0, forgotBoost: 0 };
             }
           } else if (val && typeof val === "object" && val.status) {
             migrated[id] = {
@@ -888,7 +890,10 @@
               streak: val.streak || 0,
               nextDue: val.nextDue || 0,
               wrongCount: val.wrongCount || 0,
-              spellOkCount: val.spellOkCount || 0
+              spellOkCount: val.spellOkCount || 0,
+              seenCount: val.seenCount != null ? val.seenCount : ((val.streak || 0) + (val.wrongCount || 0) || 1),
+              blindOkCount: val.blindOkCount != null ? val.blindOkCount : (val.status === "known" ? 2 : (val.status === "learning" ? 1 : 0)),
+              forgotBoost: val.forgotBoost || 0
             };
           }
         }
@@ -899,7 +904,7 @@
     }
 
     function getRec(id) {
-      return state.progress[id] || { status: "", streak: 0, nextDue: 0, wrongCount: 0, spellOkCount: 0 };
+      return state.progress[id] || { status: "", streak: 0, nextDue: 0, wrongCount: 0, spellOkCount: 0, seenCount: 0, blindOkCount: 0, forgotBoost: 0 };
     }
 
     function isDue(id) {
@@ -909,21 +914,67 @@
       return r.nextDue > 0 && Date.now() >= r.nextDue;
     }
 
+    function recordPeekPenalty(id) {
+      const prev = getRec(id);
+      const wasFamiliar = (prev.blindOkCount || 0) >= 2 || prev.status === "known";
+      state.progress[id] = {
+        ...prev,
+        status: prev.status === "unknown" ? "unknown" : "fuzzy",
+        streak: 0,
+        nextDue: 0,
+        wrongCount: (prev.wrongCount || 0) + 1,
+        forgotBoost: (prev.forgotBoost || 0) + (wasFamiliar ? 2 : 1)
+      };
+      saveProgress();
+      updateHeaderStats();
+      return state.progress[id];
+    }
+
     function recordResult(id, action, opts = {}) {
       const now = Date.now();
       const prev = getRec(id);
-      const wrongCount = (prev.wrongCount || 0) + (action === "known" ? 0 : 1);
+      const alreadyPeeked = Boolean(opts.alreadyPeeked);
+      const seenCount = (prev.seenCount || 0) + 1;
       const spellOkCount = (prev.spellOkCount || 0) + (opts.spellOk ? 1 : 0);
+
+      // If user already peeked via Space/Flip, wrongCount was already incremented on peek;
+      // clicking "known" after peeking MUST NOT count as blind recognition!
+      if (alreadyPeeked) {
+        const nextStatus = action === "unknown" ? "unknown" : "fuzzy";
+        state.progress[id] = {
+          ...prev,
+          status: nextStatus,
+          streak: 0,
+          nextDue: 0,
+          seenCount,
+          spellOkCount
+        };
+        saveProgress();
+        return state.progress[id];
+      }
+
       if (action === "known") {
+        const blindOkCount = (prev.blindOkCount || 0) + 1;
         const streak = (prev.streak || 0) + 1;
+        const forgotBoost = Math.max(0, (prev.forgotBoost || 0) - 1);
         if (streak >= 2) {
           const hrs = streak === 2 ? 24 : 48;
-          state.progress[id] = { status: "known", streak, nextDue: now + hrs * 3600000, wrongCount, spellOkCount };
+          state.progress[id] = { ...prev, status: "known", streak, nextDue: now + hrs * 3600000, seenCount, blindOkCount, spellOkCount, forgotBoost };
         } else {
-          state.progress[id] = { status: "learning", streak: 1, nextDue: now + 4 * 3600000, wrongCount, spellOkCount };
+          state.progress[id] = { ...prev, status: "learning", streak: 1, nextDue: now + 4 * 3600000, seenCount, blindOkCount, spellOkCount, forgotBoost };
         }
       } else {
-        state.progress[id] = { status: action, streak: 0, nextDue: 0, wrongCount, spellOkCount };
+        const wasFamiliar = (prev.blindOkCount || 0) >= 2 || prev.status === "known";
+        state.progress[id] = {
+          ...prev,
+          status: action,
+          streak: 0,
+          nextDue: 0,
+          wrongCount: (prev.wrongCount || 0) + 1,
+          seenCount,
+          spellOkCount,
+          forgotBoost: (prev.forgotBoost || 0) + (wasFamiliar ? 2 : 1)
+        };
       }
       saveProgress();
       return state.progress[id];
@@ -942,9 +993,11 @@
 
     function countBadges(id) {
       const r = getRec(id);
+      const seen = r.seenCount || 0;
+      const blind = r.blindOkCount || 0;
       const wc = r.wrongCount || 0;
       const sc = r.spellOkCount || 0;
-      return `<span class="badge" style="${wc > 0 ? "color:var(--bad); border-color:var(--bad);" : ""}">❌ 错 ${wc} 次</span> <span class="badge" style="${sc > 0 ? "color:var(--ok); border-color:var(--ok);" : ""}">⌨️ 拼对 ${sc} 次</span>`;
+      return `<span class="badge">🔄 已刷 ${seen} 次</span> <span class="badge" style="${blind > 0 ? "color:var(--ok); border-color:var(--ok);" : ""}">✅ 盲认 ${blind} 次</span> <span class="badge" style="${wc > 0 ? "color:var(--bad); border-color:var(--bad);" : ""}">❌ 错 ${wc} 次</span> <span class="badge" style="${sc > 0 ? "color:var(--accent); border-color:var(--accent);" : ""}">⌨️ 拼对 ${sc} 次</span>`;
     }
 
     function saveProgress() {
@@ -1027,21 +1080,56 @@
     }
 
     function rebuildQueue(resetIndex = true) {
-      const list = getFilteredWords();
-      // Prioritize unknown > fuzzy > due > unseen > learning > known
-      const rank = id => {
-        const r = state.progress[id];
-        if (!r) return 3;
-        if (r.status === "unknown") return 0;
-        if (r.status === "fuzzy") return 1;
-        if (isDue(id)) return 2;
-        if (r.status === "learning") return 4;
-        return 5;
+      const list = DATA.words;
+      // Split into:
+      // 1) familiarPool: blindOkCount >= 2 && seenCount >= 2 && forgotBoost === 0 (for random spot-checks)
+      // 2) mainPool: everything else, sorted by forgotBoost desc -> wrongCount desc -> seenCount asc -> blindOkCount asc -> docs desc
+      const familiarPool = [];
+      const mainPool = [];
+      for (const w of list) {
+        const r = getRec(w.id);
+        if ((r.blindOkCount || 0) >= 2 && (r.seenCount || 0) >= 2 && (r.forgotBoost || 0) === 0) {
+          familiarPool.push(w);
+        } else {
+          mainPool.push(w);
+        }
+      }
+
+      const priorityScore = w => {
+        const r = getRec(w.id);
+        return (r.forgotBoost || 0) * 100 + (r.wrongCount || 0) * 20 - (r.seenCount || 0) * 5 - (r.blindOkCount || 0) * 4 + (w.docs || 0) * 0.5;
       };
-      state.queue = [...list].sort((a, b) => rank(a.id) - rank(b.id) || b.docs - a.docs);
+      mainPool.sort((a, b) => priorityScore(b) - priorityScore(a));
+
+      // Shuffle familiarPool for random spot-checks
+      for (let i = familiarPool.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [familiarPool[i], familiarPool[j]] = [familiarPool[j], familiarPool[i]];
+      }
+
+      // Interleave 1 familiar spot-check every 5 main words
+      const merged = [];
+      state.spotCheckIds = new Set();
+      let fIdx = 0;
+      for (let i = 0; i < mainPool.length; i++) {
+        merged.push(mainPool[i]);
+        if ((i + 1) % 5 === 0 && fIdx < familiarPool.length) {
+          const spot = familiarPool[fIdx++];
+          merged.push(spot);
+          state.spotCheckIds.add(spot.id);
+        }
+      }
+      while (fIdx < familiarPool.length) {
+        const spot = familiarPool[fIdx++];
+        merged.push(spot);
+        state.spotCheckIds.add(spot.id);
+      }
+
+      state.queue = merged;
       if (resetIndex) {
         state.qIndex = 0;
         state.flipped = false;
+        state.peekedThisCard = false;
       } else if (state.qIndex >= state.queue.length) {
         state.qIndex = Math.max(0, state.queue.length - 1);
       }
@@ -1049,24 +1137,14 @@
 
     function updateHeaderStats() {
       const vals = Object.values(state.progress);
-      const known = vals.filter(r => r.status === "known").length;
-      const review = vals.filter(r => r.status === "fuzzy" || r.status === "unknown").length;
-      const due = DATA.words.filter(w => isDue(w.id)).length;
+      const known = vals.filter(r => (r.blindOkCount || 0) >= 2 && (r.forgotBoost || 0) === 0).length;
+      const totalSeen = vals.reduce((s, r) => s + (r.seenCount || 0), 0);
+      const blindWords = vals.filter(r => (r.blindOkCount || 0) >= 1).length;
 
-      const spellCount = DATA.words.filter(w => w.spell).length;
-      const mistakeCount = DATA.words.filter(w => w.mistake).length;
-      document.getElementById("mastery-pill").textContent = `✅ 真掌握 ${known}/${DATA.words.length}`;
+      document.getElementById("mastery-pill").textContent = `✅ 盲认稳固 ${known}/${DATA.words.length}`;
       document.getElementById("today-pill").textContent = `🔥 今日已刷 ${state.daily.count} 次`;
-      const reviewChip = document.getElementById("review-chip");
-      if (reviewChip) reviewChip.textContent = `🟡❌ 待巩固 (${review})`;
-      const dueChip = document.getElementById("due-chip");
-      if (dueChip) dueChip.textContent = `⏰ 复习 (${due})`;
-      const allChip = document.getElementById("all-chip");
-      if (allChip) allChip.textContent = `全部 (${DATA.words.length})`;
-      const spellChip = document.getElementById("spell-chip");
-      if (spellChip) spellChip.textContent = `✍️ 写译必拼 (${spellCount})`;
-      const mistakeChip = document.getElementById("mistake-chip");
-      if (mistakeChip) mistakeChip.textContent = `🩹 错词本 (${mistakeCount})`;
+      const seenPill = document.getElementById("seen-summary-pill");
+      if (seenPill) seenPill.textContent = `🔄 累计已刷 ${totalSeen} 次 · 已盲认 ${blindWords} / ${DATA.words.length} 词`;
       document.getElementById("tab-vocab").textContent = `⚡ 真题高频词 (${DATA.words.length})`;
       const idiomList = DATA.readingPhrases || [];
       const idiomDone = idiomList.filter(p => state.idiomProgress[p.id] === "known").length;
@@ -1134,8 +1212,10 @@
 
       const w = state.queue[state.qIndex];
       const rec = getRec(w.id);
+      const isSpot = state.spotCheckIds && state.spotCheckIds.has(w.id);
       const answerHtml = state.flipped ? `
         <div class="answer-box">
+          ${state.peekedThisCard ? `<div class="mistake-banner" style="background:var(--bad-soft); border-color:var(--bad); color:var(--bad);">⚠️ 已查看释义，本词已记错 +1（不计入盲认，下次优先出现）</div>` : ""}
           <p class="zh-meaning">${esc(w.pos)} ${esc(w.zh)}</p>
           ${w.mistakeNote ? `<div class="mistake-banner">⚠️ <strong>你的踩坑记录：</strong>${esc(w.mistakeNote)}</div>` : ""}
           <p class="exam-tip">💡 考点提示：${esc(w.tip)}</p>
@@ -1145,8 +1225,8 @@
           }
         </div>
       ` : `
-        <button type="button" class="btn-primary" id="flip-btn" style="justify-self:center; min-inline-size: 200px;">
-          👁️ 看释义 & 真题原句 [空格]
+        <button type="button" class="btn-primary" id="flip-btn" style="justify-self:center; min-inline-size: 230px;">
+          👁️ 查看释义 [空格 · 点看即记错+1]
         </button>
       `;
 
@@ -1154,8 +1234,8 @@
         <article class="flashcard" aria-label="单词闪卡">
           <div class="card-top">
             <div style="display:flex; flex-wrap:wrap; gap:0.35rem; align-items:center;">
-              <span class="badge">📊 9套真题出现 ${w.docs} 套</span>
-              ${statusBadge(rec, w.id)}
+              ${isSpot ? `<span class="badge" style="color:var(--warn); border-color:var(--warn);">🎲 熟词防忘抽查</span>` : ""}
+              ${(rec.forgotBoost || 0) > 0 ? `<span class="badge" style="color:var(--bad); border-color:var(--bad);">🔥 遗忘提权</span>` : ""}
               ${countBadges(w.id)}
             </div>
             <span>第 ${state.qIndex + 1} / ${state.queue.length} 词</span>
@@ -1173,14 +1253,14 @@
           ${answerHtml}
 
           <div class="card-actions" role="group" aria-label="掌握程度标记">
-            <button type="button" class="btn-ok" data-mark="known">✅ 认识 [1]</button>
+            <button type="button" class="btn-ok" data-mark="known">${state.peekedThisCard ? "➡️ 看懂了，下一词 [1]" : "✅ 盲认认识 [1]"}</button>
             <button type="button" class="btn-warn" data-mark="fuzzy">🟡 模糊 [2]</button>
             <button type="button" class="btn-bad" data-mark="unknown">❌ 不认识 [3]</button>
           </div>
 
           <div class="card-nav">
             <button type="button" id="prev-btn">← 上一个</button>
-            <span>快捷键：空格翻面 · 1/2/3标记 · V发音 · ←/→切换</span>
+            <span>未翻面直接按 [1] 才算真盲认 · 按空格看释义自动记错 +1</span>
             <button type="button" id="next-btn">下一个 →</button>
           </div>
         </article>
@@ -1190,8 +1270,7 @@
       const flipBtn = document.getElementById("flip-btn");
       if (flipBtn) {
         flipBtn.addEventListener("click", () => {
-          state.flipped = true;
-          renderFlashcard(stage);
+          triggerPeek(w.id);
         });
       }
       stage.querySelectorAll("[data-mark]").forEach(btn => {
@@ -1201,27 +1280,28 @@
       document.getElementById("next-btn").addEventListener("click", () => stepCard(1));
     }
 
-    function markWord(id, status) {
-      const rec = recordResult(id, status);
-      bumpDaily();
-      const label = rec.status === "known" ? "真掌握" : rec.status === "learning" ? "初步记住(1/2)" : rec.status === "fuzzy" ? "模糊" : "不认识";
-      announce(`${id} 标记为 ${label}`);
-
-      // If currently filtering review/due and cleared, rebuild cleanly
-      if ((state.filter === "review" && status === "known") || (state.filter === "due" && !isDue(id))) {
-        rebuildQueue(false);
-        state.flipped = false;
-      } else {
-        stepCard(1);
-        return;
+    function triggerPeek(id) {
+      if (!state.peekedThisCard) {
+        state.peekedThisCard = true;
+        recordPeekPenalty(id);
       }
+      state.flipped = true;
       renderVocabStage();
+    }
+
+    function markWord(id, status) {
+      const rec = recordResult(id, status, { alreadyPeeked: state.peekedThisCard });
+      bumpDaily();
+      const label = state.peekedThisCard ? "查看释义后继续" : (status === "known" ? "盲认成功" : status === "fuzzy" ? "模糊" : "不认识");
+      announce(`${id} 标记为 ${label}`);
+      stepCard(1);
     }
 
     function stepCard(delta) {
       if (!state.queue.length) return;
       state.qIndex = (state.qIndex + delta + state.queue.length) % state.queue.length;
       state.flipped = false;
+      state.peekedThisCard = false;
       renderVocabStage();
     }
 
@@ -2012,29 +2092,28 @@
 
     function renderStats() {
       const vals = Object.values(state.progress);
-      const known = vals.filter(r => r.status === "known").length;
-      const learning = vals.filter(r => r.status === "learning").length;
-      const fuzzy = vals.filter(r => r.status === "fuzzy").length;
-      const unknown = vals.filter(r => r.status === "unknown").length;
-      const due = DATA.words.filter(w => isDue(w.id)).length;
+      const known = vals.filter(r => (r.blindOkCount || 0) >= 2 && (r.forgotBoost || 0) === 0).length;
+      const blindOnce = vals.filter(r => (r.blindOkCount || 0) === 1).length;
+      const wrongWords = vals.filter(r => (r.wrongCount || 0) > 0).length;
+      const totalSeen = vals.reduce((s, r) => s + (r.seenCount || 0), 0);
       const total = DATA.words.length;
-      const unseen = total - known - learning - fuzzy - unknown;
+      const unseen = DATA.words.filter(w => (getRec(w.id).seenCount || 0) === 0).length;
 
       const stage = document.getElementById("stats-stage");
       stage.innerHTML = `
         <div class="flashcard">
-          <h2 style="margin:0;">📊 抗遗忘真掌握进度（连对 2 次才算真掌握）</h2>
+          <h2 style="margin:0;">📊 严格盲认进度（不看释义直接认识才算数）</h2>
           <progress class="mastery-bar" max="${total}" value="${known}"></progress>
-          <p style="margin:0; color:var(--muted);">真掌握 ${known} / ${total} 词（${Math.round(known / total * 100)}%）· 初步记住 ${learning} 词 · 到期复习 ${due} 词 · 今日已刷 ${state.daily.count} 次</p>
+          <p style="margin:0; color:var(--muted);">盲认稳固 ${known} / ${total} 词（${Math.round(known / total * 100)}%）· 累计刷词 ${totalSeen} 次 · 今日已刷 ${state.daily.count} 次</p>
           <div class="stats-grid">
-            <div class="stat-card"><div>✅ 真掌握 (连对≥2)</div><p class="stat-num" style="color:var(--ok);">${known}</p></div>
-            <div class="stat-card"><div>🌱 初步记住 (1/2)</div><p class="stat-num" style="color:var(--accent);">${learning}</p></div>
-            <div class="stat-card"><div>⏰ 当前到期复习</div><p class="stat-num" style="color:var(--warn);">${due}</p></div>
-            <div class="stat-card"><div>🟡❌ 模糊/不认识</div><p class="stat-num" style="color:var(--bad);">${fuzzy + unknown}</p></div>
+            <div class="stat-card"><div>✅ 盲认稳固 (≥2次)</div><p class="stat-num" style="color:var(--ok);">${known}</p></div>
+            <div class="stat-card"><div>🌱 盲认 1 次</div><p class="stat-num" style="color:var(--accent);">${blindOnce}</p></div>
+            <div class="stat-card"><div>🔄 累计刷词次数</div><p class="stat-num">${totalSeen}</p></div>
+            <div class="stat-card"><div>❌ 有错/看释义记录</div><p class="stat-num" style="color:var(--bad);">${wrongWords}</p></div>
             <div class="stat-card"><div>⬜ 还没刷到</div><p class="stat-num">${unseen}</p></div>
           </div>
           <div class="btn-group">
-            <button type="button" class="btn-primary" id="jump-due-btn">⏰ 去复习队列 (${due})</button>
+            <button type="button" class="btn-primary" id="jump-due-btn">🔀 智能排序开刷</button>
             <button type="button" class="btn-ok" id="jump-spell-btn">⌨️ 直接拼写考察</button>
             <button type="button" class="btn-bad" id="reset-progress-btn">🗑️ 清空本地背词记录</button>
           </div>
@@ -2045,7 +2124,8 @@
         selectTab(document.getElementById("tab-vocab"));
         state.mode = "flashcard";
         setModeButtons("flashcard");
-        setFilter("due");
+        rebuildQueue(true);
+        renderVocabStage();
       });
 
       document.getElementById("jump-spell-btn").addEventListener("click", () => {
@@ -2186,6 +2266,12 @@
       renderPhrases();
     });
 
+    document.getElementById("reshuffle-btn")?.addEventListener("click", () => {
+      rebuildQueue(true);
+      renderVocabStage();
+      announce("已按错题优先与熟词随机抽查重新排序");
+    });
+
     // Keyboard shortcuts in flashcard mode
     document.addEventListener("keydown", e => {
       if (state.activeTab !== "tab-vocab" || state.mode !== "flashcard") return;
@@ -2195,8 +2281,12 @@
 
       if (e.code === "Space" && document.activeElement?.tagName !== "BUTTON") {
         e.preventDefault();
-        state.flipped = !state.flipped;
-        renderVocabStage();
+        if (!state.flipped) {
+          triggerPeek(cur.id);
+        } else {
+          state.flipped = false;
+          renderVocabStage();
+        }
       } else if (e.key === "1") {
         markWord(cur.id, "known");
       } else if (e.key === "2") {
